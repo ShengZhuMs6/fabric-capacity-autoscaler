@@ -1,0 +1,40 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "body": [
+    { "type": "TextBlock", "text": "Fabric capacity scale-up approval", "weight": "Bolder", "size": "Large", "color": "Accent" },
+    { "type": "TextBlock", "text": "A capacity exceeded its silent scale-up budget or reached a cost threshold. Review and decide.", "wrap": true, "isSubtle": true },
+    {
+      "type": "FactSet",
+      "facts": [
+        { "title": "Capacity", "value": "${capacityName}" },
+        { "title": "Region",   "value": "${region}" },
+        { "title": "Change",   "value": "${fromSku} → ${toSku}" },
+        { "title": "Hourly Δ", "value": "€${hourlyDelta}" },
+        { "title": "Reason",   "value": "${reason}" },
+        { "title": "CPU (10m avg)", "value": "${cpuPercent}%" }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.Http",
+      "title": "Approve",
+      "style": "positive",
+      "method": "POST",
+      "url": "${approvalWebhookUrl}",
+      "body": "{\"decision\":\"approve\",\"capacityId\":\"${capacityId}\",\"targetSku\":\"${toSku}\",\"correlationId\":\"${correlationId}\"}",
+      "headers": [ { "name": "Content-Type", "value": "application/json" } ]
+    },
+    {
+      "type": "Action.Http",
+      "title": "Deny",
+      "style": "destructive",
+      "method": "POST",
+      "url": "${approvalWebhookUrl}",
+      "body": "{\"decision\":\"deny\",\"capacityId\":\"${capacityId}\",\"targetSku\":\"${toSku}\",\"correlationId\":\"${correlationId}\"}",
+      "headers": [ { "name": "Content-Type", "value": "application/json" } ]
+    }
+  ]
+}

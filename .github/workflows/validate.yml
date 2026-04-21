@@ -1,0 +1,118 @@
+name: validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Lint, build, and unit test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Bicep
+        run: |
+          curl -sLo bicep https://github.com/Azure/bicep/releases/latest/download/bicep-linux-x64
+          chmod +x bicep
+          sudo mv bicep /usr/local/bin/bicep
+          bicep --version
+
+      - name: Bicep build (main)
+        run: bicep build bicep/main.bicep --outfile /tmp/main.json
+
+      - name: Bicep build (rbac-mg)
+        run: bicep build bicep/rbac-mg.bicep --outfile /tmp/rbac.json
+
+      - name: Set up PowerShell modules
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force
+          Install-Module -Name Pester            -Scope CurrentUser -Force -MinimumVersion 5.5.0
+
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $issues = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Warning,Error `
+                     -ExcludeRule PSAvoidUsingWriteHost,PSUseShouldProcessForStateChangingFunctions
+          if ($issues) {
+            $issues | Format-Table -AutoSize
+            throw "PSScriptAnalyzer found $($issues.Count) issue(s)."
+          }
+          Write-Host "PSScriptAnalyzer: clean"
+
+      - name: Pester (FabricOps)
+        shell: pwsh
+        run: |
+          $cfg = New-PesterConfiguration
+          $cfg.Run.Path       = 'tests'
+          $cfg.Run.Throw      = $true
+          $cfg.Output.Verbosity = 'Detailed'
+          $cfg.TestResult.Enabled   = $true
+          $cfg.TestResult.OutputFormat = 'NUnitXml'
+          $cfg.TestResult.OutputPath   = 'pester-results.xml'
+          Invoke-Pester -Configuration $cfg
+
+      - name: Upload Pester results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pester-results
+          path: pester-results.xml
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: JSON / PBIP well-formedness
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path('.')
+          fails = []
+          for p in list(root.rglob('*.json')) + list(root.rglob('*.pbip')) + list(root.rglob('*.pbir')) + list(root.rglob('*.pbism')):
+              if '/node_modules/' in str(p): continue
+              try:
+                  json.loads(p.read_text())
+                  print(f'OK   {p}')
+              except Exception as e:
+                  fails.append((p, e))
+                  print(f'FAIL {p}: {e}')
+          if fails:
+              sys.exit(f"{len(fails)} JSON file(s) malformed")
+          PY
+
+      - name: Adaptive card schema check
+        shell: pwsh
+        run: |
+          Get-ChildItem adaptive-cards/*.json | ForEach-Object {
+            $j = Get-Content $_ -Raw | ConvertFrom-Json
+            if ($j.'$schema' -notmatch 'adaptivecards.io') {
+              throw "$($_.Name): missing adaptivecards.io schema reference"
+            }
+            if ($j.type -ne 'AdaptiveCard') {
+              throw "$($_.Name): type must be AdaptiveCard"
+            }
+          }
+          Write-Host "Adaptive cards: schema OK"
+
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

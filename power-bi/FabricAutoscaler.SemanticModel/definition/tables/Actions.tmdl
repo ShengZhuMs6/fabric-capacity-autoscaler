@@ -1,0 +1,77 @@
+/// Every scale/pause/resume/approval event emitted by the runbooks.
+/// Source: FabricScaleActions_CL in Log Analytics.
+table Actions
+	lineageTag: 11111111-0000-0000-0000-000000000001
+
+	column TimeGenerated      dataType: dateTime       sourceColumn: TimeGenerated       formatString: "yyyy-mm-dd hh:nn:ss"
+	column CapacityName       dataType: string         sourceColumn: CapacityName
+	column CapacityId         dataType: string         sourceColumn: CapacityId
+	column SubscriptionId     dataType: string         sourceColumn: SubscriptionId
+	column Region             dataType: string         sourceColumn: Region
+	column Action             dataType: string         sourceColumn: Action
+	column FromSku            dataType: string         sourceColumn: FromSku
+	column ToSku              dataType: string         sourceColumn: ToSku
+	column Reason             dataType: string         sourceColumn: Reason
+	column CpuPercent         dataType: double         sourceColumn: CpuPercent           formatString: "0.0\\%"
+	column InteractiveDelay   dataType: double         sourceColumn: InteractiveDelay     formatString: "0.0\\%"
+	column InteractiveRejection dataType: double       sourceColumn: InteractiveRejection formatString: "0.0\\%"
+	column BackgroundRejection  dataType: double       sourceColumn: BackgroundRejection  formatString: "0.0\\%"
+	column TransitionSeconds  dataType: int64          sourceColumn: TransitionSeconds
+	column TransitionHealthy  dataType: boolean        sourceColumn: TransitionHealthy
+	column HourlyCostDeltaEUR dataType: double         sourceColumn: HourlyCostDeltaEUR   formatString: "#,0.00 €"
+	column BaselineSku        dataType: string         sourceColumn: BaselineSku
+	column ApprovalRequired   dataType: boolean        sourceColumn: ApprovalRequired
+	column Actor              dataType: string         sourceColumn: Actor
+	column CorrelationId      dataType: string         sourceColumn: CorrelationId
+
+	/// --- Measures ---
+	measure 'Actions Count' = COUNTROWS(Actions)
+		formatString: #,0
+
+	measure 'Scale-ups MTD' = CALCULATE(COUNTROWS(Actions), Actions[Action] = "ScaleUp", DATESMTD(DateTbl[Date]))
+		formatString: #,0
+
+	measure 'Scale-downs MTD' = CALCULATE(COUNTROWS(Actions), Actions[Action] = "ScaleDown", DATESMTD(DateTbl[Date]))
+		formatString: #,0
+
+	measure 'Pauses MTD' = CALCULATE(COUNTROWS(Actions), Actions[Action] = "Pause", DATESMTD(DateTbl[Date]))
+		formatString: #,0
+
+	measure 'MTD Savings EUR' =
+		VAR _hours   = 24 * DAY(TODAY())
+		VAR _ladder  = SkuPrices
+		VAR _base    = CALCULATE(SUMX(VALUES(Actions[BaselineSku]), LOOKUPVALUE(SkuPrices[Price], SkuPrices[Sku], Actions[BaselineSku])))
+		VAR _actual  = CALCULATE(SUMX(VALUES(Actions[ToSku]),       LOOKUPVALUE(SkuPrices[Price], SkuPrices[Sku], Actions[ToSku])))
+		RETURN MAX(0, (_base - _actual) * _hours)
+		formatString: "#,0 €"
+		displayFolder: Savings
+
+	measure 'Pending Approvals' =
+		VAR _req = CALCULATETABLE(VALUES(Actions[CorrelationId]), Actions[Action] = "ApprovalRequested")
+		VAR _dec = CALCULATETABLE(VALUES(Actions[CorrelationId]), Actions[Actor]  = "Approval")
+		RETURN COUNTROWS(EXCEPT(_req, _dec))
+		formatString: #,0
+
+	measure 'P95 Transition Seconds' =
+		PERCENTILEX.INC(
+			FILTER(Actions, Actions[Action] IN {"ScaleUp","ScaleDown"} && NOT ISBLANK(Actions[TransitionSeconds])),
+			Actions[TransitionSeconds], 0.95
+		)
+		formatString: #,0
+
+	measure 'Unhealthy Transitions' =
+		CALCULATE(COUNTROWS(Actions), Actions[TransitionHealthy] = FALSE)
+		formatString: #,0
+
+	/// --- M expression (DirectQuery over Azure Monitor Logs) ---
+	partition Actions-partition = m
+		mode: directQuery
+		source = ```
+			let
+			    Source = AzureMonitorLogs.Database(LogAnalyticsUri, null),
+			    Query  = Value.NativeQuery(Source, "FabricScaleActions_CL | project TimeGenerated, CapacityName, CapacityId, SubscriptionId, Region, Action, FromSku, ToSku, Reason, CpuPercent, InteractiveDelay, InteractiveRejection, BackgroundRejection, TransitionSeconds, TransitionHealthy, HourlyCostDeltaEUR, BaselineSku, ApprovalRequired, Actor, CorrelationId")
+			in
+			    Query
+		```
+
+	annotation PBI_ResultType = Table

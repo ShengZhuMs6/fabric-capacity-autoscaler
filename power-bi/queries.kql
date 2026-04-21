@@ -1,0 +1,113 @@
+// =============================================================================
+// KQL queries for the Fabric Autoscaler Power BI report.
+// Point Power BI (DirectQuery or scheduled refresh) at the Log Analytics
+// workspace and use these as M-query backed tables.
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// 1. Action log — every scale/pause/resume/approval event
+// -----------------------------------------------------------------------------
+FabricScaleActions_CL
+| order by TimeGenerated desc
+| project TimeGenerated, CapacityName, Region, Action, FromSku, ToSku,
+          CpuPercent, InteractiveDelay, InteractiveRejection, BackgroundRejection,
+          TransitionSeconds, TransitionHealthy,
+          HourlyCostDeltaEUR, Reason, ApprovalRequired, Actor
+
+// -----------------------------------------------------------------------------
+// 2. Tier history ribbon (for ribbon chart per capacity)
+// -----------------------------------------------------------------------------
+FabricScaleActions_CL
+| where Action in ('ScaleUp', 'ScaleDown', 'Pause', 'Resume')
+| summarize arg_max(TimeGenerated, ToSku) by CapacityName, bin(TimeGenerated, 1h)
+| project TimeGenerated, CapacityName, Sku = ToSku
+
+// -----------------------------------------------------------------------------
+// 3. Month-to-date savings vs baseline
+// -----------------------------------------------------------------------------
+// Approximation: integrate (baseline_cost - actual_cost) over each capacity's
+// SKU timeline this month. 'Baseline' = BaselineSku captured on each action row.
+let ladder = datatable(Sku:string, Price:real) [
+  'F2', 0.38, 'F4', 0.76, 'F8', 1.51, 'F16', 3.02, 'F32', 6.04,
+  'F64', 12.08, 'F128', 24.16, 'F256', 48.32, 'F512', 96.64,
+  'F1024', 193.28, 'F2048', 386.56, 'Paused', 0
+];
+let startOfMonth = startofmonth(now());
+FabricScaleActions_CL
+| where TimeGenerated >= startOfMonth
+| extend EffectiveSku = iif(Action == 'Pause', 'Paused', ToSku)
+| order by CapacityName asc, TimeGenerated asc
+| extend NextTime = coalesce(next(TimeGenerated), now())
+| extend DurationHours = (NextTime - TimeGenerated) / 1h
+| join kind=leftouter (ladder | project ActualSku=Sku, ActualPrice=Price)    on $left.EffectiveSku == $right.ActualSku
+| join kind=leftouter (ladder | project BaseSku=Sku, BasePrice=Price)         on $left.BaselineSku == $right.BaseSku
+| extend SavingsEUR = (BasePrice - ActualPrice) * DurationHours
+| summarize TotalSavingsEUR = round(sum(SavingsEUR), 2) by CapacityName
+| order by TotalSavingsEUR desc
+
+// -----------------------------------------------------------------------------
+// 4. Tenant-wide MTD savings KPI
+// -----------------------------------------------------------------------------
+let ladder2 = datatable(Sku:string, Price:real) [
+  'F2', 0.38, 'F4', 0.76, 'F8', 1.51, 'F16', 3.02, 'F32', 6.04,
+  'F64', 12.08, 'F128', 24.16, 'F256', 48.32, 'F512', 96.64,
+  'F1024', 193.28, 'F2048', 386.56, 'Paused', 0
+];
+FabricScaleActions_CL
+| where TimeGenerated >= startofmonth(now())
+| extend EffectiveSku = iif(Action == 'Pause', 'Paused', ToSku)
+| order by CapacityName asc, TimeGenerated asc
+| extend NextTime = coalesce(next(TimeGenerated), now())
+| extend DurationHours = (NextTime - TimeGenerated) / 1h
+| join kind=leftouter (ladder2 | project ActualSku=Sku, ActualPrice=Price) on $left.EffectiveSku == $right.ActualSku
+| join kind=leftouter (ladder2 | project BaseSku=Sku, BasePrice=Price)     on $left.BaselineSku == $right.BaseSku
+| summarize MtdSavingsEUR = round(sum((BasePrice - ActualPrice) * DurationHours), 2)
+
+// -----------------------------------------------------------------------------
+// 5. Flap detector — capacities scaling more than 8 times in 24h
+// -----------------------------------------------------------------------------
+FabricScaleActions_CL
+| where TimeGenerated >= ago(24h)
+| where Action in ('ScaleUp', 'ScaleDown')
+| summarize Scales = count() by CapacityName
+| where Scales > 8
+| order by Scales desc
+
+// -----------------------------------------------------------------------------
+// 6. Approval backlog — pending approvals (last 24h) with no matching decision
+// -----------------------------------------------------------------------------
+let requested = FabricScaleActions_CL
+  | where Action == 'ApprovalRequested' and TimeGenerated >= ago(24h)
+  | project CorrelationId, RequestedAt = TimeGenerated, CapacityName, FromSku, ToSku, Reason;
+let decided = FabricScaleActions_CL
+  | where Actor == 'Approval' | project CorrelationId, DecidedAt = TimeGenerated, Decision = Action;
+requested
+| join kind=leftouter decided on CorrelationId
+| where isnull(DecidedAt)
+| project RequestedAt, CapacityName, FromSku, ToSku, Reason, AgeHours = round((now() - RequestedAt)/1h, 1)
+| order by AgeHours desc
+
+// -----------------------------------------------------------------------------
+// 7. Scale transition health — the "is PATCH hurting us?" visibility
+//    Shows transition duration per action + flags any action that failed
+//    to return the capacity to Active within 180s.
+// -----------------------------------------------------------------------------
+FabricScaleActions_CL
+| where Action in ('ScaleUp','ScaleDown') and isnotnull(TransitionSeconds)
+| summarize
+    Actions           = count(),
+    P50_Seconds       = percentile(TransitionSeconds, 50),
+    P95_Seconds       = percentile(TransitionSeconds, 95),
+    Max_Seconds       = max(TransitionSeconds),
+    UnhealthyCount    = countif(TransitionHealthy == false)
+  by CapacityName, bin(TimeGenerated, 1d)
+| order by TimeGenerated desc
+
+// -----------------------------------------------------------------------------
+// 8. Opt-out cost exposure (run from Azure Resource Graph, NOT Log Analytics)
+// -----------------------------------------------------------------------------
+// resources
+// | where type =~ 'microsoft.fabric/capacities'
+// | where tolower(tostring(tags['FabricAutoScale'])) == 'disabled'
+// | project name, subscriptionId, resourceGroup, sku=sku.name,
+//           justification=tostring(tags['Justification'])

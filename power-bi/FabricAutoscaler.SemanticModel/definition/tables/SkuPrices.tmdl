@@ -1,0 +1,30 @@
+/// Hourly list price per F-SKU (EUR). Adjust these values to your contract pricing.
+/// Consumed by MTD Savings EUR measure.
+table SkuPrices
+	lineageTag: 11111111-0000-0000-0000-000000000002
+
+	column Sku   dataType: string sourceColumn: Sku
+	column Price dataType: double sourceColumn: Price formatString: "#,0.00 €"
+
+	partition SkuPrices-partition = m
+		mode: import
+		source = ```
+			let
+			    Source = Table.FromRecords({
+			      [Sku="F2",    Price=0.38],
+			      [Sku="F4",    Price=0.76],
+			      [Sku="F8",    Price=1.51],
+			      [Sku="F16",   Price=3.02],
+			      [Sku="F32",   Price=6.04],
+			      [Sku="F64",   Price=12.08],
+			      [Sku="F128",  Price=24.16],
+			      [Sku="F256",  Price=48.32],
+			      [Sku="F512",  Price=96.64],
+			      [Sku="F1024", Price=193.28],
+			      [Sku="F2048", Price=386.56]
+			    })
+			in
+			    Source
+		```
+
+	annotation PBI_ResultType = Table

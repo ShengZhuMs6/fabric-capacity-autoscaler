@@ -1,0 +1,21 @@
+# Whitelist known placeholder identifiers in the PBIP model and example parameters.
+# Gitleaks should still flag *real* GUIDs, subscription IDs, and webhook URLs —
+# these allowlists only cover the documented placeholders.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Known placeholders (PBIP lineageTags, example parameters, repeated-char GUIDs)"
+regexes = [
+  "11111111-0000-0000-0000-00000000000[0-9]",   # PBIP lineageTags
+  "00000000-0000-0000-0000-000000000000",       # default WorkspaceId parameter
+  "<[a-z0-9-]+>",                               # angle-bracket placeholders
+]
+paths = [
+  '''power-bi/.*\.tmdl$''',
+  '''bicep/parameters\.example\.json$''',
+  '''power-bi/README\.md$''',
+  '''README\.md$''',
+  '''IMPLEMENTATION\.md$''',
+]

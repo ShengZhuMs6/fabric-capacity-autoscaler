@@ -1,0 +1,27 @@
+/// Capacities that have opted out of autoscale (FabricAutoScale=disabled tag).
+/// Source: Azure Resource Graph via the Power BI Resource Graph connector.
+/// NOTE: Requires the user opening this report to have Reader on the subs in scope.
+table OptOuts
+	lineageTag: 11111111-0000-0000-0000-000000000003
+
+	column Name           dataType: string sourceColumn: name
+	column ResourceGroup  dataType: string sourceColumn: resourceGroup
+	column SubscriptionId dataType: string sourceColumn: subscriptionId
+	column Sku            dataType: string sourceColumn: sku
+	column Justification  dataType: string sourceColumn: justification
+
+	measure 'OptOut Count' = COUNTROWS(OptOuts)
+		formatString: #,0
+
+	partition OptOuts-partition = m
+		mode: import
+		source = ```
+			let
+			    Source = AzureResourceGraph.Query(
+			      "resources | where type =~ 'microsoft.fabric/capacities' | where tolower(tostring(tags['FabricAutoScale'])) == 'disabled' | project name, subscriptionId, resourceGroup, sku=tostring(sku.name), justification=tostring(tags['Justification'])",
+			      null)
+			in
+			    Source
+		```
+
+	annotation PBI_ResultType = Table

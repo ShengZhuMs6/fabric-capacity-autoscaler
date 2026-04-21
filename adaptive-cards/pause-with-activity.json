@@ -1,0 +1,40 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "body": [
+    { "type": "TextBlock", "text": "Fabric capacity pause — activity detected", "weight": "Bolder", "size": "Large", "color": "Warning" },
+    { "type": "TextBlock", "text": "The autoscaler wants to pause this capacity but sees recent CPU activity. Approve only if you are sure no workloads will be interrupted.", "wrap": true },
+    {
+      "type": "FactSet",
+      "facts": [
+        { "title": "Capacity",       "value": "${capacityName}" },
+        { "title": "Region",         "value": "${region}" },
+        { "title": "Current SKU",    "value": "${fromSku}" },
+        { "title": "Peak CPU (5m)",  "value": "${peakCpu}%" },
+        { "title": "Idle since",     "value": "${idleSince}" },
+        { "title": "Projected save", "value": "€${hourlySaving}/hour" }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.Http",
+      "title": "Pause anyway",
+      "style": "destructive",
+      "method": "POST",
+      "url": "${approvalWebhookUrl}",
+      "body": "{\"decision\":\"approve\",\"capacityId\":\"${capacityId}\",\"targetSku\":\"Paused\",\"correlationId\":\"${correlationId}\"}",
+      "headers": [ { "name": "Content-Type", "value": "application/json" } ]
+    },
+    {
+      "type": "Action.Http",
+      "title": "Keep running",
+      "style": "positive",
+      "method": "POST",
+      "url": "${approvalWebhookUrl}",
+      "body": "{\"decision\":\"deny\",\"capacityId\":\"${capacityId}\",\"targetSku\":\"Paused\",\"correlationId\":\"${correlationId}\"}",
+      "headers": [ { "name": "Content-Type", "value": "application/json" } ]
+    }
+  ]
+}

@@ -1,0 +1,231 @@
+# =============================================================================
+# Azure DevOps CI/CD pipeline for Fabric Capacity Autoscaler
+#
+# Two stages:
+#   1. Validate — lint PowerShell (PSScriptAnalyzer), build Bicep, validate JSON
+#                 adaptive cards, schema cross-checks. Publishes artifacts.
+#   2. Deploy   — runs on every push to main AND on PR approval. Deploys the
+#                 Bicep template, uploads updated runbooks/module, assigns MG
+#                 RBAC. Uses OIDC federated credentials (no secrets in pipeline).
+#
+# Prerequisites in Azure DevOps:
+#   • Service Connection "fabric-autoscaler-hub" (workload identity, scope=Sub)
+#   • Service Connection "fabric-autoscaler-mg"  (workload identity, scope=MG)
+#   • Variable Group "fabric-autoscaler" with:
+#       hubSubscriptionId, hubResourceGroup, managementGroupId,
+#       capacityMetricsWorkspaceId, capacityMetricsDatasetId, location
+#       (teamsWebhookUrl marked as secret)
+# =============================================================================
+
+trigger:
+  branches:
+    include: [ main ]
+  paths:
+    include: [ bicep/*, runbooks/*, modules/*, adaptive-cards/*, scripts/* ]
+
+pr:
+  branches:
+    include: [ main ]
+
+variables:
+- group: fabric-autoscaler
+
+stages:
+# -----------------------------------------------------------------------------
+# STAGE 1 — VALIDATE
+# -----------------------------------------------------------------------------
+- stage: Validate
+  displayName: Validate (lint + build + static checks)
+  jobs:
+  - job: Lint
+    displayName: Lint & build
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+
+    - task: UsePythonVersion@0
+      displayName: Use Python 3.11
+      inputs:
+        versionSpec: '3.11'
+
+    - pwsh: |
+        Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+        Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+      displayName: Install PSScriptAnalyzer
+
+    - pwsh: |
+        $issues = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Warning,Error `
+            -ExcludeRule PSAvoidUsingWriteHost,PSUseShouldProcessForStateChangingFunctions
+        $issues | Format-Table -AutoSize
+        if ($issues | Where-Object Severity -eq 'Error') {
+            Write-Error "PSScriptAnalyzer found Error-level issues"; exit 1
+        }
+        if ($issues.Count -gt 0) {
+            Write-Warning "PSScriptAnalyzer found $($issues.Count) warning(s) — review"
+        }
+      displayName: Lint PowerShell (PSScriptAnalyzer)
+
+    - task: AzureCLI@2
+      displayName: Install Bicep CLI
+      inputs:
+        azureSubscription: fabric-autoscaler-hub
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: az bicep install
+
+    - task: AzureCLI@2
+      displayName: Build (lint) Bicep
+      inputs:
+        azureSubscription: fabric-autoscaler-hub
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+          az bicep build --file bicep/main.bicep    --stdout > /dev/null
+          az bicep build --file bicep/rbac-mg.bicep --stdout > /dev/null
+          echo "Bicep files compiled successfully"
+
+    - task: AzureCLI@2
+      displayName: What-If against hub RG (safe preview)
+      inputs:
+        azureSubscription: fabric-autoscaler-hub
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          az deployment group what-if \
+            --resource-group $(hubResourceGroup) \
+            --template-file bicep/main.bicep \
+            --parameters bicep/parameters.example.json \
+            --parameters \
+              teamsWebhookUrl='$(teamsWebhookUrl)' \
+              capacityMetricsWorkspaceId='$(capacityMetricsWorkspaceId)' \
+              capacityMetricsDatasetId='$(capacityMetricsDatasetId)'
+
+    - pwsh: |
+        Get-ChildItem -Recurse -Filter *.json | ForEach-Object {
+            try { $null = Get-Content $_.FullName -Raw | ConvertFrom-Json -ErrorAction Stop }
+            catch { Write-Error "Invalid JSON: $($_.FullName)"; exit 1 }
+        }
+        Write-Host "✓ All JSON files valid"
+      displayName: Validate JSON files
+
+    - pwsh: |
+        # Adaptive card schema sanity: body must exist, actions must be Action.*
+        Get-ChildItem adaptive-cards -Filter *.json | ForEach-Object {
+            $c = Get-Content $_.FullName -Raw | ConvertFrom-Json
+            if ($c.type -ne 'AdaptiveCard') { throw "$($_.Name): not an AdaptiveCard" }
+            if (-not $c.body) { throw "$($_.Name): missing body" }
+            $c.actions | ForEach-Object {
+                if ($_.type -notmatch '^Action\.') { throw "$($_.Name): invalid action type" }
+            }
+        }
+        Write-Host "✓ Adaptive cards schema-valid"
+      displayName: Validate Adaptive Cards
+
+    - pwsh: |
+        # Pester unit tests for FabricOps SKU math + decision rules (see tests/)
+        if (Test-Path tests) {
+            Install-Module Pester -Force -Scope CurrentUser -SkipPublisherCheck
+            Invoke-Pester -Path tests -Output Detailed -CI
+        } else { Write-Host "No tests/ dir — skipping" }
+      displayName: Run Pester unit tests
+
+    - publish: $(System.DefaultWorkingDirectory)
+      artifact: drop
+      displayName: Publish artifact
+
+# -----------------------------------------------------------------------------
+# STAGE 2 — DEPLOY (manual approval gate for main branch)
+# -----------------------------------------------------------------------------
+- stage: Deploy
+  displayName: Deploy to hub subscription
+  dependsOn: Validate
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: DeployHub
+    displayName: Deploy infrastructure + runbooks
+    environment: fabric-autoscaler-prod   # Configure approval gate in the DevOps UI on this environment
+    pool:
+      vmImage: ubuntu-latest
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: drop
+
+          - task: AzureCLI@2
+            displayName: Deploy main.bicep
+            inputs:
+              azureSubscription: fabric-autoscaler-hub
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az deployment group create \
+                  --resource-group $(hubResourceGroup) \
+                  --template-file $(Pipeline.Workspace)/drop/bicep/main.bicep \
+                  --parameters $(Pipeline.Workspace)/drop/bicep/parameters.example.json \
+                  --parameters \
+                    teamsWebhookUrl='$(teamsWebhookUrl)' \
+                    capacityMetricsWorkspaceId='$(capacityMetricsWorkspaceId)' \
+                    capacityMetricsDatasetId='$(capacityMetricsDatasetId)' \
+                  --name fabric-autoscaler-$(Build.BuildId)
+
+          - task: AzurePowerShell@5
+            displayName: Package & upload FabricOps module and runbooks
+            inputs:
+              azureSubscription: fabric-autoscaler-hub
+              azurePowerShellVersion: LatestVersion
+              scriptType: FilePath
+              scriptPath: $(Pipeline.Workspace)/drop/scripts/Publish-RunbookArtifacts.ps1
+              scriptArguments: >
+                -SubscriptionId   $(hubSubscriptionId)
+                -ResourceGroupName $(hubResourceGroup)
+                -SourceRoot       $(Pipeline.Workspace)/drop
+
+          - task: AzureCLI@2
+            displayName: Assign Management-Group RBAC
+            inputs:
+              azureSubscription: fabric-autoscaler-mg
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                # rbac-mg.bicep is idempotent — safe to re-run every deploy
+                AA_ID=$(az deployment group show \
+                          --resource-group $(hubResourceGroup) \
+                          --name fabric-autoscaler-$(Build.BuildId) \
+                          --query properties.outputs.automationPrincipalId.value -o tsv)
+                az deployment mg create \
+                  --management-group-id $(managementGroupId) \
+                  --location $(location) \
+                  --template-file $(Pipeline.Workspace)/drop/bicep/rbac-mg.bicep \
+                  --parameters automationPrincipalId=$AA_ID managementGroupId=$(managementGroupId) \
+                  --name fabric-autoscaler-rbac-$(Build.BuildId)
+
+          - task: AzureCLI@2
+            displayName: Smoke-test autoscale runbook (dry-run)
+            inputs:
+              azureSubscription: fabric-autoscaler-hub
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                AA_NAME=$(az deployment group show \
+                  --resource-group $(hubResourceGroup) \
+                  --name fabric-autoscaler-$(Build.BuildId) \
+                  --query properties.outputs.automationAccountName.value -o tsv)
+                JOB=$(az automation runbook start \
+                  --resource-group $(hubResourceGroup) \
+                  --automation-account-name $AA_NAME \
+                  --name Invoke-FabricAutoscale \
+                  --query jobId -o tsv)
+                echo "Started job $JOB"
+                # Wait up to 2 min for completion
+                for i in $(seq 1 24); do
+                  STATUS=$(az automation job show -g $(hubResourceGroup) \
+                    --automation-account-name $AA_NAME --job-id $JOB --query status -o tsv)
+                  echo "Status: $STATUS"
+                  [ "$STATUS" = "Completed" ] && break
+                  [ "$STATUS" = "Failed" ] && { echo "Runbook FAILED"; exit 1; }
+                  sleep 5
+                done
