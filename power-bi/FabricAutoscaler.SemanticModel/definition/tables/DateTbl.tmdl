@@ -1,0 +1,37 @@
+/// Calendar table used for time-intelligence measures (DATESMTD, DATESYTD).
+/// Auto-generated from 2024-01-01 to 2027-12-31; adjust range in Power Query if needed.
+table DateTbl
+	lineageTag: 11111111-0000-0000-0000-000000000004
+	dataCategory: Time
+
+	column Date       dataType: dateTime sourceColumn: Date       formatString: "yyyy-mm-dd"  isKey
+	column Year       dataType: int64    sourceColumn: Year       formatString: 0
+	column Quarter    dataType: string   sourceColumn: Quarter
+	column Month      dataType: int64    sourceColumn: Month      formatString: 0
+	column MonthName  dataType: string   sourceColumn: MonthName   sortByColumn: Month
+	column YearMonth  dataType: string   sourceColumn: YearMonth
+	column Day        dataType: int64    sourceColumn: Day        formatString: 0
+	column DayOfWeek  dataType: string   sourceColumn: DayOfWeek
+
+	partition DateTbl-partition = m
+		mode: import
+		source = ```
+			let
+			    StartDate = #date(2024,1,1),
+			    EndDate   = #date(2027,12,31),
+			    Days      = Duration.Days(EndDate - StartDate) + 1,
+			    Dates     = List.Dates(StartDate, Days, #duration(1,0,0,0)),
+			    T         = Table.FromList(Dates, Splitter.SplitByNothing(), {"Date"}),
+			    T1        = Table.TransformColumnTypes(T, {{"Date", type date}}),
+			    T2        = Table.AddColumn(T1, "Year",      each Date.Year([Date]), Int64.Type),
+			    T3        = Table.AddColumn(T2, "Quarter",   each "Q" & Text.From(Date.QuarterOfYear([Date])), type text),
+			    T4        = Table.AddColumn(T3, "Month",     each Date.Month([Date]), Int64.Type),
+			    T5        = Table.AddColumn(T4, "MonthName", each Date.MonthName([Date]), type text),
+			    T6        = Table.AddColumn(T5, "YearMonth", each Text.From(Date.Year([Date])) & "-" & Text.PadStart(Text.From(Date.Month([Date])),2,"0"), type text),
+			    T7        = Table.AddColumn(T6, "Day",       each Date.Day([Date]), Int64.Type),
+			    T8        = Table.AddColumn(T7, "DayOfWeek", each Date.DayOfWeekName([Date]), type text)
+			in
+			    T8
+		```
+
+	annotation PBI_ResultType = Table

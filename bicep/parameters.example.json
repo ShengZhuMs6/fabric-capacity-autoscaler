@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "location":          { "value": "westeurope" },
+    "prefix":            { "value": "fabscl" },
+    "teamsWebhookUrl":   { "value": "https://prod-XX.westeurope.logic.azure.com:443/workflows/..." },
+    "globalMaxSku":      { "value": "F128" },
+    "globalMinSku":      { "value": "F4" },
+    "cooldownMinutes":   { "value": 30 },
+    "idlePauseHours":    { "value": 12 },
+    "dailyScaleUpBudget":{ "value": 4 },
+    "capacityMetricsWorkspaceId": { "value": "<pbi-workspace-guid-hosting-metrics-app>" },
+    "capacityMetricsDatasetId":   { "value": "<semantic-model-guid>" },
+    "scaleDownRequiresIdleMin":   { "value": 5 }
+  }
+}
